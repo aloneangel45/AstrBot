@@ -1573,6 +1573,7 @@ async def test_adapter_rebuilds_pool_and_receives_update(monkeypatch, failure_mo
             method = http_request.url.path.rsplit("/", 1)[-1]
             params = parse_qs(http_request.content.decode())
             if method == "getUpdates":
+                assert http_request.extensions["timeout"]["pool"] == 10.0
                 if broken_pool:
                     broken_attempts += 1
                     if failure_mode == "pool_timeout":
@@ -1603,7 +1604,9 @@ async def test_adapter_rebuilds_pool_and_receives_update(monkeypatch, failure_mo
                 result = True
             return httpx.Response(200, json={"ok": True, "result": result})
 
-        client = httpx.AsyncClient(transport=httpx.MockTransport(respond))
+        client = httpx.AsyncClient(
+            **(request._client_kwargs | {"transport": httpx.MockTransport(respond)})
+        )
         clients.append(client)
         return client
 
@@ -1612,7 +1615,15 @@ async def test_adapter_rebuilds_pool_and_receives_update(monkeypatch, failure_mo
         if len(received_texts) >= 3:
             received.set()
 
+    restart_delays: list[float] = []
+
     async def fast_sleep(delay: float) -> None:
+        if (
+            adapter.application is not first_application
+            and not adapter._application_started
+            and not adapter._terminating
+        ):
+            restart_delays.append(delay)
         await real_sleep(min(delay, 0.01))
 
     monkeypatch.setattr(HTTPXRequest, "_build_client", build_client)
@@ -1648,6 +1659,8 @@ async def test_adapter_rebuilds_pool_and_receives_update(monkeypatch, failure_mo
             await adapter.terminate()
             await asyncio.wait_for(task, timeout=5)
     assert received_texts == ["A", "B", "C"]
+    expected_cooldown = 0.3 if failure_mode == "pool_timeout" else 0.1
+    assert restart_delays == pytest.approx([expected_cooldown])
     assert 45 in seen_offsets
     assert pending_updates == []
     assert len(polling_requests) == 2
@@ -1655,13 +1668,54 @@ async def test_adapter_rebuilds_pool_and_receives_update(monkeypatch, failure_mo
 
 
 @pytest.mark.asyncio
+async def test_pool_timeout_streak_resets_outside_failure_window():
+    recovery = asyncio.Event()
+    pool_timeout = httpx.PoolTimeout("pool exhausted")
+    clock = SimpleNamespace(value=100.0)
+    fake_loop = SimpleNamespace(time=lambda: clock.value)
+
+    async with _TelegramPollingRequest(
+        recovery, recovery_threshold=3, failure_window=10.0
+    ) as request:
+        with (
+            patch(
+                "astrbot.core.platform.sources.telegram.tg_adapter.asyncio.get_running_loop",
+                return_value=fake_loop,
+            ),
+            patch.object(
+                request._client, "request", AsyncMock(side_effect=pool_timeout)
+            ),
+        ):
+            for _ in range(2):
+                with pytest.raises(TimedOut):
+                    await request.do_request(
+                        "https://example.invalid/getUpdates", "POST"
+                    )
+            assert request._consecutive_pool_timeouts == 2
+            assert not recovery.is_set()
+
+            clock.value += 15.0
+            with pytest.raises(TimedOut):
+                await request.do_request("https://example.invalid/getUpdates", "POST")
+            assert request._consecutive_pool_timeouts == 1
+            assert not recovery.is_set()
+
+
+@pytest.mark.asyncio
 async def test_telegram_restart_backoff():
     TelegramPlatformAdapter = _load_telegram_adapter()
     capped = TelegramPlatformAdapter(
-        make_platform_config("telegram", telegram_polling_restart_delay=1.0),
+        make_platform_config(
+            "telegram",
+            telegram_polling_restart_delay=1.0,
+            telegram_polling_recovery_threshold=7,
+            telegram_polling_failure_window=float("inf"),
+        ),
         {},
         asyncio.Queue(),
     )
+    assert capped._polling_recovery_threshold == 7
+    assert capped._polling_failure_window == 60.0
     assert [capped._next_restart_delay() for _ in range(7)] == [
         1.0,
         2.0,
@@ -1783,6 +1837,7 @@ async def test_polling_request_only_clears_recovery_on_valid_updates_response():
                 "https://example.invalid/getUpdates", "POST"
             ) == (ok_response.status_code, ok_response.content)
             on_success.assert_called_once()
+            assert not request.pool_timeout_recovery_requested
 
     recovery.set()
     async with _TelegramPollingRequest(recovery, recovery_threshold=3) as request:

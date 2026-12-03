@@ -1,5 +1,6 @@
 import asyncio
 import json
+import math
 import os
 import re
 import uuid
@@ -65,6 +66,8 @@ class _TelegramPollingRequest(HTTPXRequest):
         self,
         recovery_requested: asyncio.Event,
         recovery_threshold: int,
+        failure_window: float = 60.0,
+        *,
         on_success: Callable[[], None] | None = None,
         on_timeout: Callable[[], None] | None = None,
     ) -> None:
@@ -73,12 +76,16 @@ class _TelegramPollingRequest(HTTPXRequest):
         Args:
             recovery_requested: Event observed by the adapter's recovery loop.
             recovery_threshold: Consecutive pool timeouts needed to request recovery.
+            failure_window: Maximum gap in seconds between consecutive pool timeouts.
             on_success: Optional callback invoked when a polling request succeeds.
             on_timeout: Optional callback invoked when a polling request times out.
         """
-        super().__init__(connection_pool_size=1)
+        super().__init__(connection_pool_size=1, pool_timeout=10.0)
         self._recovery_requested = recovery_requested
         self._recovery_threshold = recovery_threshold
+        self._failure_window = failure_window
+        self._last_pool_timeout_at = 0.0
+        self.pool_timeout_recovery_requested = False
         self._on_success = on_success
         self._on_timeout = on_timeout
         self._consecutive_pool_timeouts = 0
@@ -104,16 +111,25 @@ class _TelegramPollingRequest(HTTPXRequest):
             if self._on_timeout is not None:
                 self._on_timeout()
             if isinstance(error.__cause__, httpx.PoolTimeout):
+                now = asyncio.get_running_loop().time()
+                if (
+                    self._last_pool_timeout_at > 0.0
+                    and now - self._last_pool_timeout_at > self._failure_window
+                ):
+                    self._consecutive_pool_timeouts = 0
+                self._last_pool_timeout_at = now
                 self._consecutive_pool_timeouts += 1
                 if (
                     self._consecutive_pool_timeouts >= self._recovery_threshold
                     and not self._recovery_requested.is_set()
                 ):
                     logger.warning(
-                        "Telegram polling encountered %s consecutive pool timeouts; "
+                        "Telegram polling encountered %s consecutive pool timeouts within %.1fs; "
                         "scheduling client rebuild.",
                         self._consecutive_pool_timeouts,
+                        self._failure_window,
                     )
+                    self.pool_timeout_recovery_requested = True
                     self._recovery_requested.set()
             else:
                 self._consecutive_pool_timeouts = 0
@@ -136,6 +152,7 @@ class _TelegramPollingRequest(HTTPXRequest):
                     and isinstance(parsed.get("result"), list)
                 )
             if is_valid_api_ok:
+                self.pool_timeout_recovery_requested = False
                 if self._on_success is not None:
                     self._on_success()
                 else:
@@ -222,8 +239,12 @@ class TelegramPlatformAdapter(Platform):
         self._polling_restart_delay = delay
         self._polling_max_restart_delay = max(delay, 60.0)
         self._consecutive_restart_attempts = 0
-        self._polling_recovery_threshold = 5
-        self._polling_failure_window = 60.0
+        self._polling_recovery_threshold = self._parse_positive_int_config(
+            "telegram_polling_recovery_threshold", 5
+        )
+        self._polling_failure_window = self._parse_positive_float_config(
+            "telegram_polling_failure_window", 60.0
+        )
         self._application_started = False
         self._forum_topic_names: dict[tuple[str, int | None], str] = {}
         self._build_application()
@@ -238,16 +259,72 @@ class TelegramPlatformAdapter(Platform):
             "telegram_media_group_max_wait", 10.0
         )  # max seconds - hard cap to prevent indefinite delay
 
-    def _next_restart_delay(self) -> float:
+    def _parse_positive_int_config(self, key: str, default: int) -> int:
+        raw = self.config.get(key, default)
+        if isinstance(raw, bool):
+            logger.warning(
+                "Invalid %r value %r in config, falling back to default %s",
+                key,
+                raw,
+                default,
+            )
+            return default
+        try:
+            value = int(raw)
+        except (TypeError, ValueError, OverflowError):
+            logger.warning(
+                "Invalid %r value %r in config, falling back to default %s",
+                key,
+                raw,
+                default,
+            )
+            return default
+        return max(1, value)
+
+    def _parse_positive_float_config(self, key: str, default: float) -> float:
+        raw = self.config.get(key, default)
+        if isinstance(raw, bool):
+            logger.warning(
+                "Invalid %r value %r in config, falling back to default %s",
+                key,
+                raw,
+                default,
+            )
+            return default
+        try:
+            value = float(raw)
+        except (TypeError, ValueError, OverflowError):
+            logger.warning(
+                "Invalid %r value %r in config, falling back to default %s",
+                key,
+                raw,
+                default,
+            )
+            return default
+        if not math.isfinite(value):
+            logger.warning(
+                "Non-finite %r value %r in config, falling back to default %s",
+                key,
+                raw,
+                default,
+            )
+            return default
+        return max(1.0, value)
+
+    def _next_restart_delay(self, *, pool_timeout: bool = False) -> float:
         """Compute the next capped exponential backoff delay for polling restarts.
+
+        Args:
+            pool_timeout: Whether pool exhaustion triggered the rebuild.
 
         Returns:
             Delay in seconds before attempting the next polling restart.
         """
         self._consecutive_restart_attempts += 1
         exponent = min(self._consecutive_restart_attempts - 1, 20)
+        multiplier = max(2**exponent, 3 if pool_timeout else 1)
         return min(
-            self._polling_restart_delay * (2**exponent),
+            self._polling_restart_delay * multiplier,
             self._polling_max_restart_delay,
         )
 
@@ -272,19 +349,19 @@ class TelegramPlatformAdapter(Platform):
         self._last_polling_timeout_at = self._loop.time()
 
     def _build_application(self) -> None:
+        self._polling_request = _TelegramPollingRequest(
+            self._polling_recovery_requested,
+            self._polling_recovery_threshold,
+            self._polling_failure_window,
+            on_success=self._on_polling_success,
+            on_timeout=self._on_polling_timeout,
+        )
         self.application = (
             ApplicationBuilder()
             .token(self.config["telegram_token"])
             .base_url(self.base_url)
             .base_file_url(self.file_base_url)
-            .get_updates_request(
-                _TelegramPollingRequest(
-                    self._polling_recovery_requested,
-                    self._polling_recovery_threshold,
-                    on_success=self._on_polling_success,
-                    on_timeout=self._on_polling_timeout,
-                )
-            )
+            .get_updates_request(self._polling_request)
             .build()
         )
         message_handler = TelegramMessageHandler(
@@ -431,6 +508,9 @@ class TelegramPlatformAdapter(Platform):
                         self._consecutive_restart_attempts = 0
                         self._consecutive_polling_failures = 0
                     if self._polling_recovery_requested.is_set():
+                        pool_timeout = (
+                            self._polling_request.pool_timeout_recovery_requested
+                        )
                         await self._recreate_application()
                         restarting_after_recovery = True
                         break
@@ -446,7 +526,7 @@ class TelegramPlatformAdapter(Platform):
                     continue
 
                 if not self._terminating:
-                    delay = self._next_restart_delay()
+                    delay = self._next_restart_delay(pool_timeout=pool_timeout)
                     logger.info(
                         "Telegram client rebuilt; restarting polling in %.1fs.",
                         delay,
